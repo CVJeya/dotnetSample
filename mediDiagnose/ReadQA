@@ -1,0 +1,441 @@
+"On the frontend, I split state and async flow cleanly: RxJS handles timing, cancellation, and retries—like debounceTime plus switchMap on search—and I bridge the result into a Signal with toSignal() so templates stay simple and zoneless-friendly.
+For shipping, GitHub Actions authenticates to AWS with OIDC instead of long-lived keys. It runs tests, builds the Angular bundle, and uploads hashed assets to S3 with long cache headers while keeping index.html short-lived so users don't get stuck on stale releases.
+For the .NET API, the same workflow builds one container image tagged with the Git SHA, pushes it, registers a new ECS task definition, and rolls it out behind the load balancer. If a deploy fails, I check the stopped task reason before logs—startup crashes, missing secrets, and health-check mismatches show up there first. Rolling back means pointing ECS to the previous task definition, which only works cleanly if database changes are backward-compatible."
+
+
+Tough follow-up probes
+
+1. RxJS → Signals: Your search input uses toSignal(results$, { initialValue: [] }). The API returns 500 once, and now typing does nothing. Why, and what's the fix?
+	• What they're testing: Stream completion vs. error handling.
+	• Strong answer: catchError was outside switchMap, so the outer stream terminated on the first failure. Put catchError on the inner HTTP observable, return a fallback (of([])), and set an error Signal so the search box stays alive.
+	• First grade: One spilled cup shouldn't close the whole kitchen.
+2. Signals: You store filters in a Signal, call filters().tags.push('urgent'), and nothing re-renders. Why?
+	• What they're testing: Reference equality, not "Angular is broken."
+	• Strong answer: push() mutates the array in place, so the object reference didn't change. Replace it via filters.update(f => ({ ...f, tags: [...f.tags, 'urgent'] })).
+	• First grade: Adding a sticker inside a closed folder looks the same from outside.
+3. ECS: Tasks start, stay up for 20 seconds, then get killed—and your .NET logs show zero exceptions. Where do you look?
+	• What they're testing: Separating app bugs from orchestrator kills.
+	• Strong answer: Check the stopped task reason and exit code first. Failed ALB health checks (wrong path, port, or slow startup) trigger a drain/stop with no exception; exit code 137 points to OOM kill, often from buffering big exports or caches in RAM.
+	• First grade: No broken toy—someone unplugged it because it didn't answer or got too full.
+4. S3: You upload new Angular files with --delete, and active users hit chunk errors for 30 minutes. Why?
+	• What they're testing: Deploy ordering, not just S3 commands.
+	• Strong answer: Open tabs still hold the old index.html, which points to hashed JS files --delete just removed. Upload new hashed files first, update index.html (and invalidate CloudFront if it's in front), and clean up old chunks on a delay.
+	• First grade: Don't erase page 2 while someone is still reading page 1.
+5. GitHub Actions: Staging passed, so you rebuild the Docker image for production with a new flag. Why does that bite teams?
+	• What they're testing: Artifact promotion vs. rebuilding.
+	• Strong answer: Rebuilding pulls different packages or subtly different output, so you didn't actually test what you shipped. Build once, tag by commit SHA (better yet, pin by digest), and pass environment config at runtime—secrets from Secrets Manager, non-secrets in task env vars.
+	• First grade: Don't bake a second cake after tasting the first one
+
+.NET 8, ASP.NET Core, Microservices & Events
+
+1. What is the difference between .NET Framework and .NET 8?
+	• Interview answer: .NET Framework is Windows-only legacy runtime; .NET 8 is cross-platform, faster, cloud-ready, and a Long-Term Support (LTS) release for containers and Linux hosts.
+	• First grade: One toy only works in your bedroom. The new toy works at school, grandma's house, and the park.
+2. How does Dependency Injection (DI) work in ASP.NET Core?
+	• Interview answer: Classes ask for interfaces in their constructor, and the DI container creates and cleans them up based on lifetime (Transient, Scoped, Singleton).
+	• First grade: You ask for a spoon. You do not go build a spoon factory first.
+3. Explain Transient, Scoped, and Singleton with one mistake people make.
+	• Interview answer: Transient is new every ask, Scoped is one per HTTP request, Singleton is one for the whole app; putting a Scoped DbContext inside a Singleton breaks thread safety and leaks state.
+	• First grade: Fresh napkin every bite, one plate for lunch, one big fridge for all week. Do not leave your messy lunch plate inside the fridge forever.
+4. How does ASP.NET Core middleware work?
+	• Interview answer: Middleware is an ordered pipeline where each step runs before and after the next; wrong order (like auth after endpoints) breaks security.
+	• First grade: Shoes, then socks feels silly. Order matters when getting dressed.
+5. What makes a REST API clean for enterprise apps?
+	• Interview answer: Predictable resource URLs, proper status codes (200, 201, 400, 404, 409), ProblemDetails errors, versioning, and idempotent writes where retries happen.
+	• First grade: Put toys in the right bins with clear pictures. Do not hide blocks in the snack drawer.
+6. How do you validate input without turning controllers into a mess?
+	• Interview answer: Validate request shape at the API boundary, check business rules in application services, and return field-level ProblemDetails.
+	• First grade: Check if the backpack is zipped at the door. Check homework inside the classroom.
+7. Why use async and await in C#?
+	• Interview answer: It frees worker threads while waiting on databases or HTTP calls so the server handles more traffic without spinning up extra threads.
+	• First grade: While cookies bake, you set the table. You do not stare at the oven door.
+8. What happens if you call .Result or .Wait() on a Task in ASP.NET Core?
+	• Interview answer: You block a thread-pool thread, which causes thread-pool starvation and timeouts under load.
+	• First grade: Ten kids want water, and one kid blocks the fountain just staring at it.
+9. How do you keep EF Core queries fast?
+	• Interview answer: Use AsNoTracking() for reads, project only needed columns, index filter/sort columns, and watch for N+1 queries in loops.
+	• First grade: Carry only the book you need. Do not haul the whole shelf.
+10. When should you split a monolith into microservices, and when should you not?
+	• Interview answer: Split when teams, scaling, or failure isolation truly need it; start with a modular monolith when boundaries are still fuzzy so you skip network and deployment pain.
+	• First grade: Do not build five treehouses before you can keep one clean.
+11. Sync HTTP vs. event-driven messaging between services—how do you choose?
+	• Interview answer: Use HTTP when the caller needs an answer right now; use events when other services react later without blocking the user.
+	• First grade: Asking "can I have juice?" needs an answer now. Putting a drawing on the fridge lets everyone see it later.
+12. What is the Outbox pattern?
+	• Interview answer: Save business data and an outbox message in the same database transaction, then publish the message asynchronously so a crash does not lose the event.
+	• First grade: Put the letter in the envelope before you walk outside, so you do not drop half of it.
+13. Why must event consumers be idempotent?
+	• Interview answer: Queues deliver at-least-once, so duplicates arrive; track processed message IDs or make updates safe to repeat.
+	• First grade: If someone says "clap twice" twice, know you already did your turn.
+14. How do you handle a slow downstream API without taking down your service?
+	• Interview answer: Set timeouts, retry only safe/idempotent calls with backoff + jitter, and add a circuit breaker or fallback.
+	• First grade: Knock three times. Do not bang on the door all day.
+15. How do you secure an ASP.NET Core API?
+	• Interview answer: Validate JWTs (issuer, audience, expiry), enforce authorization per resource, keep secrets out of Git, and never trust client-sent user IDs or prices.
+	• First grade: Check the sticker pass at the gate, and do not let kids write their own price tags.
+16. What do you look for in a .NET code review?
+	• Interview answer: Missing auth checks, swallowed exceptions, missing CancellationToken, unpaged queries, and tests that only mirror code instead of behavior.
+	• First grade: Check the brakes and helmet, not just the paint color.
+
+Angular, TypeScript, HTML5, CSS3 & Bootstrap
+
+17. Why use standalone components in modern Angular?
+	• Interview answer: Components declare their own imports, lazy loading is simpler, and you skip giant NgModule files that hide what a screen actually needs.
+	• First grade: Pack your own lunchbox instead of sharing one giant mystery crate.
+18. Signals vs. RxJS Observables—how do you split the job?
+	• Interview answer: Signals hold synchronous UI state and derived values (computed); RxJS handles async flows like debouncing, cancellation, and retries.
+	• First grade: A chalkboard shows what is true right now. A garden hose moves water over time.
+19. What does zoneless Angular change?
+	• Interview answer: Angular stops guessing after random timers and updates when Signals, async pipe, template events, or markForCheck() tell it state changed.
+	• First grade: Raise your hand when you need help instead of making the teacher check every desk every second.
+20. Why must you avoid mutating arrays/objects inside a Signal?
+	• Interview answer: Signals check reference equality; push() keeps the same reference, so create a new array with .update(list => [...list, item]).
+	• First grade: Putting a new crayon inside the same closed box looks the same from outside. Show a fresh tray.
+21. Why use track in @for?
+	• Interview answer: Angular matches items by ID instead of tearing down and rebuilding DOM rows when data refreshes.
+	• First grade: Name tags let kids keep their chairs when someone new joins the line.
+22. switchMap vs. exhaustMap vs. concatMap?
+	• Interview answer: switchMap cancels old search requests; exhaustMap ignores double-clicks on Save; concatMap runs updates one by one in order.
+	• First grade: New question wins; ignore button mashing; take turns in line.
+23. Where should catchError go with switchMap?
+	• Interview answer: Inside switchMap on the inner HTTP call; outside kills the outer stream so typing again stops working.
+	• First grade: If one block falls, pick up that block. Do not knock over the whole table.
+24. Template-driven vs. reactive forms in enterprise apps?
+	• Interview answer: Reactive forms fit complex validation, dynamic rows, and unit testing; template-driven forms work for tiny screens.
+	• First grade: Big Lego sets need the instruction book. A three-piece puzzle does not.
+25. How do you make reusable UI components without creating a monster?
+	• Interview answer: Keep inputs small, emit clear events, project custom content (ng-content), and leave API calls in feature containers.
+	• First grade: A cup holds water. Do not glue a toaster and a bike to the cup.
+26. How does TypeScript prevent real bugs (and how do teams ruin it)?
+	• Interview answer: strict mode and discriminated unions catch missing cases at compile time; any turns those checks off until users hit them.
+	• First grade: Labels keep salt out of cereal. Peeling off the labels ruins breakfast.
+27. How do you use HTML5 properly in Angular templates?
+	• Interview answer: Use real <button>, <label>, <main>, and <nav> instead of clickable <div>s so keyboard focus and screen readers work.
+	• First grade: Use a door to walk through, not a painted wall.
+28. How do you keep CSS3 and Bootstrap maintainable?
+	• Interview answer: Use Bootstrap grid, spacing, and theme variables first; avoid !important wars and deep overrides of internal classes.
+	• First grade: Color inside the lines before inventing brand-new rules.
+29. How do you make a Bootstrap page truly responsive?
+	• Interview answer: Design mobile-first, wrap wide tables safely, avoid fixed pixel widths, and test narrow screens with real long words.
+	• First grade: Clothes should still fit when you sit down, not only when you stand still.
+30. How do you handle auth tokens and CORS safely between Angular and .NET?
+	• Interview answer: Allow only known origins (never * with credentials), use HttpOnly cookies or carefully guarded tokens, and never trust HTML strings without sanitization.
+	• First grade: Only open the door for people on the list, and do not eat candy off the sidewalk.
+31. What slows down an Angular app most often?
+	• Interview answer: Huge initial bundles (no lazy routes), rendering thousands of rows at once, and heavy work running on every view check.
+	• First grade: Carrying ten backpacks makes walking slow.
+
+AWS, CI/CD & Production Troubleshooting
+
+32. How do you host an Angular app vs. a .NET 8 API on AWS?
+	• Interview answer: Static Angular files go on S3 + CloudFront; containerized .NET 8 APIs run well on ECS Fargate behind an ALB.
+	• First grade: Pictures hang on the wall. The kitchen cooks hot food in the back.
+33. Why does refreshing /orders/42 on S3 + CloudFront break if misconfigured?
+	• Interview answer: S3 has no file at /orders/42; serve index.html for app routes, but keep missing /assets/* as real 404s.
+	• First grade: Asking for room 42 still goes through the front door. A missing shoe is still missing.
+34. Why do users see broken JS chunks right after an Angular deploy?
+	• Interview answer: Open tabs still reference old hashed filenames that got deleted; keep old chunks briefly and refresh index.html.
+	• First grade: Do not throw away page 2 while someone is still reading page 1.
+35. ECS task role vs. task execution role?
+	• Interview answer: The execution role lets ECS pull images and fetch startup secrets; the task role is what your .NET app uses for AWS calls.
+	• First grade: One key starts the bus. Another key opens your classroom.
+36. How do you apply least privilege in IAM?
+	• Interview answer: Grant only exact actions on exact resource ARNs—never *—and trim unused permissions over time.
+	• First grade: Give the pet sitter the house key, not the bank safe.
+37. SQS vs. SNS vs. EventBridge?
+	• Interview answer: SQS buffers work for a consumer; SNS fans out to many subscribers; EventBridge routes events by rules across services.
+	• First grade: A cubby holds your mail. A megaphone tells everyone. A sorting hat sends notes to the right room.
+38. What is a Dead-Letter Queue (DLQ) for?
+	• Interview answer: After a few failed tries, poison messages move to a DLQ so one bad item does not block the whole queue.
+	• First grade: Put the broken puzzle piece in a side cup so the game keeps going.
+39. How do you store secrets for .NET on AWS?
+	• Interview answer: Use Secrets Manager or SSM Parameter Store, inject at runtime, and never commit secrets to Git or Docker images.
+	• First grade: Do not tape your diary password to your forehead.
+40. How do you make CloudWatch useful when production breaks?
+	• Interview answer: Log structured JSON with a correlation/trace ID, route template, status, and duration—never passwords or tokens.
+	• First grade: Write "spilled milk in kitchen at 3:00," not a giant messy scribble.
+41. What should a CI/CD pipeline do before deploying?
+	• Interview answer: Restore, build, lint, run tests, scan dependencies/secrets, build once, and promote that same artifact from staging to prod.
+	• First grade: Bake one cake, taste a crumb, then serve that same cake.
+42. How do you change a database table without breaking running .NET containers?
+	• Interview answer: Expand first (add nullable column), deploy new code, backfill, then remove the old column in a later deploy.
+	• First grade: Put on the new coat before taking off the sweater in the snow.
+43. An ECS .NET container dies with exit code 137—what happened?
+	• Interview answer: Usually out-of-memory kill; stream big files instead of buffering them in RAM, and watch unbounded caches.
+	• First grade: You stuffed too many toys in the box, and the lid popped off.
+44. Health checks pass, then users get 502 or 504 under traffic—where do you look?
+	• Interview answer: Thread-pool blocking, slow DB queries, missing timeouts, and Kestrel vs. ALB keep-alive timeout mismatch.
+	• First grade: The door opens fine for one kid, then jams when the whole bus arrives.
+45. How do you work well with BAs, architects, QA, and DevOps?
+	• Interview answer: Clarify edge cases early with BAs, agree on boundaries with architects, give QA test data and failure cases, and build observability with DevOps.
+	• First grade: Share the rules before recess so nobody cries halfway through.
+
+
+------------------
+Angular (1–12)
+
+1. How do input() and output() differ from @Input() and @Output()?
+	• Interview answer: input() gives you a Signal directly, so computed() reacts without ngOnChanges boilerplate. output() drops EventEmitter / RxJS coupling for simple child-to-parent events.
+	• First grade: A new note shows up on your board by itself. You don't have to keep checking the mailbox.
+2. When does effect() create bugs?
+	• Interview answer: Using effect() to copy one piece of state into another causes extra cycles and hard-to-trace updates. Derive values with computed(); save effect() for DOM, storage, or logging.
+	• First grade: Copying your homework from notebook A to B to A forever gets messy. Just read notebook A.
+3. Why does toSignal() sometimes throw or show undefined?
+	• Interview answer: Outside an injection context it needs an Injector. And if the Observable hasn't emitted synchronously, the Signal starts undefined unless you pass initialValue.
+	• First grade: An empty cup has nothing in it until someone pours—unless you put water in first.
+4. How do route guards and interceptors work without classes?
+	• Interview answer: Functional guards (CanActivateFn) and interceptors (HttpInterceptorFn) use inject() directly. Keep guards fast—redirecting on missing auth is fine, but slow API calls freeze navigation.
+	• First grade: Check the hall pass fast. Don't make kids stand in the hallway for ten minutes.
+5. What goes wrong in an HTTP auth interceptor during token refresh?
+	• Interview answer: Five parallel 401s trigger five refresh calls, and retrying without a flag loops forever. Share one in-flight refresh stream, skip auth endpoints, and log out cleanly if refresh fails.
+	• First grade: One kid asks the teacher for chalk. Five kids don't all run at once.
+6. How do you share state between sibling components without jumping straight to NgRx?
+	• Interview answer: Lift state to the parent, or put private Signals behind asReadonly() in a feature-scoped service. Reach for a store library when many screens coordinate complex transitions.
+	• First grade: Keep one scoreboard on the wall instead of letting everyone write different numbers.
+7. Why do Bootstrap modals, tooltips, or dropdowns act weird in Angular?
+	• Interview answer: Bootstrap's JS mutates DOM outside Angular, and overflow or z-index on a parent clips overlays. Prefer Angular-native wrappers or explicit lifecycle cleanup on destroy.
+	• First grade: A pop-up book tears if you shut it inside a tight drawer.
+8. How do you stop a slow table from freezing the browser?
+	• Interview answer: Page on the server, use track by ID, avoid heavy template functions, and virtualize only when users genuinely need long scrolling lists.
+	• First grade: Don't dump 1,000 puzzle pieces on the floor if you only play with 20.
+9. What breaks when you forget unsubscribe—and what doesn't?
+	• Interview answer: HttpClient completes after one response, so it rarely leaks on its own. Router streams, intervals, WebSockets, and shared subjects do leak—use async, toSignal(), or takeUntilDestroyed().
+	• First grade: Turn off the garden hose when you go inside. A single raindrop stops by itself.
+10. How do you handle API errors so every screen doesn't invent its own banner?
+	• Interview answer: Normalize ProblemDetails in one place: 401 refreshes or redirects, 400 maps to field errors, and 5xx/network failures show a retryable message with a trace ID.
+	• First grade: One fire alarm sound is better than ten different whistles.
+11. Smart vs. dumb components—where do people overdo it?
+	• Interview answer: Splitting tiny components into five pass-through layers hides who owns state. Split when reuse, testing, or change isolation actually pays off.
+	• First grade: Don't put one grape inside five boxes.
+12. What do you test in Angular so Vitest runs actually catch UAT bugs?
+	• Interview answer: Test what users do—fill inputs, click buttons, assert rendered text and API payloads—not private fields. Use await fixture.whenStable() for async updates.
+	• First grade: Test if the bike rolls and stops. Don't count the bolts inside the bell.
+
+AWS (13–22)
+
+13. Public subnet vs. private subnet—where do ALB and ECS go?
+	• Interview answer: Put the internet-facing ALB in public subnets; put ECS tasks and databases in private subnets. When ECS can't pull an image or reach Secrets Manager, check NAT or VPC endpoints.
+	• First grade: The front porch faces the street. Your bed stays inside.
+14. Security group vs. IAM—how do you tell them apart fast?
+	• Interview answer: Security groups control network traffic (ports and sources); IAM controls AWS API calls (s3:PutObject, dynamodb:GetItem). Timeouts smell like networking; AccessDenied smells like IAM.
+	• First grade: A fence stops who walks in. A permission slip says what you can touch.
+15. Why does an ECS deploy roll back before traffic ever switches?
+	• Interview answer: Usually startup crash (bad env var, missing secret), image pull failure, or target group health checks failing on path, port, or status code. Check stopped task reason first, then CloudWatch logs.
+	• First grade: If the new bus won't start, keep kids on the old bus.
+16. Target group health check vs. /health/ready—how do you split them?
+	• Interview answer: Keep liveness cheap so a brief DB blip doesn't trigger a restart storm. Use readiness to stop sending new traffic when a hard dependency is down.
+	• First grade: "Are you awake?" is different from "Are you ready to run a race?"
+17. Environment variables vs. Secrets Manager in ECS?
+	• Interview answer: Non-sensitive config (ASPNETCORE_ENVIRONMENT, feature flags) goes in plain env vars. Connection strings and keys go in Secrets Manager or Parameter Store—never baked into Docker layers.
+	• First grade: Write your name on your lunchbox. Keep your house key hidden.
+18. Why do S3 + CloudFront changes look "not deployed"?
+	• Interview answer: CloudFront cached index.html. Serve hashed JS/CSS with long cache headers, keep index.html no-cache, and invalidate /index.html after upload.
+	• First grade: Put up the new menu board, not just new food in the kitchen.
+19. When do you pick RDS (PostgreSQL / SQL Server) vs. DynamoDB?
+	• Interview answer: Pick RDS for joins, ad-hoc reporting, and multi-row transactions. Pick DynamoDB when access patterns are fixed upfront and single-digit-millisecond key lookups matter.
+	• First grade: A binder lets you flip and compare pages. Cubbies are super fast when you know your cubby number.
+20. How do you stop CloudWatch from hiding the bug you need?
+	• Interview answer: Emit one JSON line per event, pass a correlation ID from Angular header to .NET logs, and log exceptions once at the boundary instead of spamming every layer.
+	• First grade: Write one clear note instead of yelling the same story five times.
+21. How do you debug a slow .NET endpoint on AWS without guessing?
+	• Interview answer: Split total time into ALB, app CPU/threads, DB query, and downstream HTTP. Usually one slow query, missing index, or unpaged list explains 90% of it.
+	• First grade: Time each part of getting ready so you know if shoes or breakfast made you late.
+22. What is the difference between scaling out tasks and scaling up CPU/RAM?
+	• Interview answer: Scaling out adds tasks for concurrency and fault tolerance. Scaling up helps memory-heavy work—but won't fix a lock or hot database table.
+	• First grade: More cashiers help a long line. A bigger register won't unlock a stuck drawer.
+
+GitHub Actions & Azure DevOps → AWS (23–26)
+
+23. How do GitHub Actions and Azure DevOps authenticate to AWS without static keys?
+	• Interview answer: Use OIDC federation—GitHub Actions (id-token: write) or Azure DevOps workload identity federation assumes an IAM role for short-lived credentials. Lock the trust policy to your repo and branch or environment.
+	• First grade: Get a visitor sticker for today instead of carrying a spare key forever.
+24. How do GitHub Actions concepts map to Azure DevOps when shipping to AWS?
+	• Interview answer: Workflows map to pipelines, environments + approvals map to Azure DevOps environments, and reusable workflows map to YAML templates. Build the container once, tag by commit SHA, and promote that digest.
+	• First grade: Same recipe, different kitchen labels.
+25. Why tag Docker images with the Git SHA instead of :latest?
+	• Interview answer: :latest changes under your feet, so staging and prod drift and rollbacks become guesswork. A commit SHA or digest tells you exact code running in ECS.
+	• First grade: Put today's date on the milk, not just "milk."
+26. How do you roll back a bad release in 5 minutes?
+	• Interview answer: Point ECS back to the previous task definition revision, redeploy the previous frontend build (keeping old chunks briefly), and make sure DB migrations were backward-compatible.
+	• First grade: Keep yesterday's shoes by the door in case the new ones pinch
+
+-----
+
+At a 3-year Angular interview, interviewers aren't testing obscure RxJS trivia—they want to know which "event" mechanism fits which job, and whether you can wire an Observable without leaks, double submits, or dead streams.
+
+1. The 4 "events" in Angular (don't mix them up)
+
+
+Mechanism	          Syntax	          Emits	                      Use when	                            C# twin
+DOM event	        (click)="save()"	  Once per action	            Button click, blur, keydown	          UI click handler
+Child output()	  readonly saved = 
+                  output<string>()	  When child calls .emit(v)	  Child tells parent what happened	    event Action<string>?
+Form valueChanges	ctrl.valueChanges	  Observable<T> on edit	      Search, filters, draft auto-save	    Stream of edits
+Router events	    router.events	      Observable<Event>	          Spinner, analytics, scroll reset	    Request pipeline hook
+
+ts
+// Child emits up; parent handles it (child does not call HttpClient)
+@Component({
+  selector: 'app-delete-btn',
+  standalone: true,
+  template: `
+    <button type="button" (click)="confirmed.emit(itemId())">
+      Delete
+    </button>
+  `,
+})
+export class DeleteBtnComponent {
+  readonly itemId = input.required<string>();
+  readonly confirmed = output<string>();
+}
+Use code with caution.
+html
+<!-- Parent -->
+<app-delete-btn [itemId]="row.id" (confirmed)="deleteRow($event)" />
+Use code with caution.
+• Trap: Calling output() an Observable. It isn't—don't try .pipe(...) on it.
+• First grade: DOM event = doorbell. output() = kid calling mom. valueChanges = tattletale for every letter. Router event = hallway announcements.
+
+2. Observable anatomy (create, pipe, consume)
+
+An Observable is lazy: nothing runs until something consumes it (toSignal(), async pipe, or .subscribe()).
+ts
+import { Observable } from 'rxjs';
+
+// Cold: each consumer starts its own run
+const ticks$ = new Observable<number>((subscriber) => {
+  let n = 0;
+  const id = window.setInterval(() => subscriber.next(++n), 1000);
+
+  // Teardown runs on unsubscribe
+  return () => clearInterval(id);
+});
+---
+Three callbacks exist on a stream:
+• next(value) — a value arrived (0, 1, or many times).
+• error(err) — stream failed and stops forever.
+• complete() — stream finished normally and stops forever.
+
+3. Cold Observable vs. Subject vs. BehaviorSubject
+
+
+Type	                        Starts with value?	Late subscriber gets last value?	Typical 3-year use
+Cold Observable (HttpClient)	No	                  No (re-runs)	                    API calls
+Subject<T>	                  No	                  No	                              Action triggers (save$, refresh$)
+BehaviorSubject<T>	          Yes	                  Yes (latest 1)	                  Legacy shared state (Signals replace most of this)
+ReplaySubject<T>(n)	          No	                  Yes (last n)	                    Replaying recent events
+
+Keep Subjects private—expose .asObservable() (or a read-only Signal) so random components can't call .next(...).
+
+4. End-to-end 3-year example (search + refresh + save)
+
+ts
+import { HttpClient } from '@angular/common/http';
+import { Component, inject, signal } from '@angular/core';
+import { takeUntilDestroyed, toSignal } from '@angular/core/rxjs-interop';
+import { FormControl, ReactiveFormsModule } from '@angular/forms';
+import {
+  catchError,
+  debounceTime,
+  distinctUntilChanged,
+  EMPTY,
+  exhaustMap,
+  merge,
+  of,
+  startWith,
+  Subject,
+  switchMap,
+  tap,
+} from 'rxjs';
+
+@Component({
+  selector: 'app-patients',
+  standalone: true,
+  imports: [ReactiveFormsModule],
+  template: `
+    <input [formControl]="search" placeholder="Search" />
+    <button type="button" (click)="refresh$.next()">Refresh</button>
+    <button type="button" (click)="save$.next('P-101')">Approve</button>
+    <p>{{ status() }}</p>
+    <p>Matches: {{ rows().length }}</p>
+  `,
+})
+export class PatientsComponent {
+  private http = inject(HttpClient);
+
+  search = new FormControl('', { nonNullable: true });
+  refresh$ = new Subject<void>();
+  save$ = new Subject<string>();
+  status = signal('Ready');
+
+  private query$ = this.search.valueChanges.pipe(
+    debounceTime(300),
+    distinctUntilChanged(),
+    startWith('')
+  );
+
+  rows = toSignal(
+    merge(this.query$, this.refresh$).pipe(
+      switchMap(() =>
+        this.http
+          .get<string[]>(`/api/patients?q=${encodeURIComponent(this.search.value)}`)
+          .pipe(catchError(() => of([])))
+      )
+    ),
+    { initialValue: [] }
+  );
+
+  constructor() {
+    this.save$
+      .pipe(
+        tap(() => this.status.set('Saving')),
+        exhaustMap((id) =>
+          this.http.post(`/api/patients/${id}/approve`, {}).pipe(
+            tap(() => {
+              this.status.set('Saved');
+              this.refresh$.next();
+            }),
+            catchError(() => {
+              this.status.set('Failed');
+              return EMPTY;
+            })
+          )
+        ),
+        takeUntilDestroyed()
+      )
+      .subscribe();
+  }
+}
+Use code with caution.
+
+5. Methods & actions cheat sheet
+
+
+Need	                Use	                    Syntax	                    Watch out for
+Transform value	      map	                  map(x => x.name)	            Keep pure—no HTTP calls inside
+Skip values	          filter	              filter(x => x.length > 1)	    Blocks stream silently when false
+Side effect 
+(log, status)	        tap	                  tap(() => saving.set(true))  	Don't reshape values here
+Wait for pause	      debounceTime	        debounceTime(300)	            Delays first emit unless handled
+Skip same value	      distinctUntilChanged	distinctUntilChanged()	      Reference check on objects
+Seed initial trigger	startWith	            startWith('')	                Needed so combineLatest starts
+Cancel old request	  switchMap	            switchMap(q => api(q))	      Reads only—not for writes
+Ignore double-click	  exhaustMap	          exhaustMap(p => save(p))	    Drops clicks while busy
+Queue in order	      concatMap	            concatMap(p => save(p))	      One slow call backs up the line
+Parallel with limit	  mergeMap	            mergeMap(id => api(id), 3)	  Pass concurrency cap
+Wait for all to finish	forkJoin	          forkJoin({ a: a$, b: b$ })	  Never emits if one never completes
+React to latest of each	combineLatest	      combineLatest([a$, b$])	      Waits until all emit once
+Merge triggers	        merge	              merge(search$, refresh$)	    Emits whenever any fires
+Survive API failure	    catchError	        catchError(() => of([]))	    Put inside *Map, not outside
+Retry transient 
+failure	                retry	             retry({ count: 2, delay: 500 })	                Idempotent GETs only
+Share one HTTP call	    shareReplay	        shareReplay({ bufferSize: 1, refCount: true })	Without refCount, can linger
+Stop on destroy	        takeUntilDestroyed	  takeUntilDestroyed()	                        Put at the end of .pipe(...)
+Stream -> Signal	      toSignal	            toSignal(obs$, { initialValue: [] })	        Handles subscribe + cleanup
+
+
+6. Three questions interviewers love at 3 years
+
+1. Why didn't HttpClient.post(...) run? Nothing consumed it—no .subscribe(), async, or toSignal().
+2. Why forkJoin instead of combineLatest for page-load APIs? forkJoin waits for completion and emits once; combineLatest re-emits every time any source changes.
+3. Do you unsubscribe from HttpClient? It completes after one response, so it doesn't stay open—still use takeUntilDestroyed() so a late response doesn't run after you leave the page.
