@@ -1,6 +1,6 @@
 "On the frontend, I split state and async flow cleanly: RxJS handles timing, cancellation, and retries—like debounceTime plus switchMap on search—and I bridge the result into a Signal with toSignal() so templates stay simple and zoneless-friendly.
-For shipping, GitHub Actions authenticates to AWS with OIDC instead of long-lived keys. It runs tests, builds the Angular bundle, and uploads hashed assets to S3 with long cache headers while keeping index.html short-lived so users don't get stuck on stale releases.
-For the .NET API, the same workflow builds one container image tagged with the Git SHA, pushes it, registers a new ECS task definition, and rolls it out behind the load balancer. If a deploy fails, I check the stopped task reason before logs—startup crashes, missing secrets, and health-check mismatches show up there first. Rolling back means pointing ECS to the previous task definition, which only works cleanly if database changes are backward-compatible."
+For shipping, GitHub Actions authenticates to AWS with OIDC(Open ID Connect) instead of long-lived keys. It runs tests, builds the Angular bundle, and uploads hashed assets to S3 with long cache headers while keeping index.html short-lived so users don't get stuck on stale releases.
+For the .NET API, the same workflow builds one container image tagged with the Git SHA(Secure Hash Algorithm), pushes it, registers a new ECS task definition, and rolls it out behind the load balancer. If a deploy fails, I check the stopped task reason before logs—startup crashes, missing secrets, and health-check mismatches show up there first. Rolling back means pointing ECS to the previous task definition, which only works cleanly if database changes are backward-compatible."
 
 
 Tough follow-up probes
